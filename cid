@@ -1927,6 +1927,93 @@ def calc(text: str):
     return None
 
 
+def build_local_index():
+    """Собирает локальный поисковый индекс: закладки, история, заметки, RSS, коллекции."""
+    docs = []
+    for b in BOOKMARKS.data:
+        docs.append({"kind": "Закладка", "title": b.get("title") or b.get("url", ""),
+                     "url": b.get("url", ""), "body": b.get("folder", "")})
+    for h in HISTORY.data:
+        docs.append({"kind": "История", "title": h.get("title") or h.get("url", ""),
+                     "url": h.get("url", ""), "body": ""})
+    for n in NOTES.data if isinstance(NOTES.data, list) else []:
+        if isinstance(n, dict):
+            docs.append({"kind": "Заметка", "title": n.get("title") or "Без названия",
+                         "url": "cid://notes", "body": n.get("text", "")})
+        elif isinstance(n, str):
+            docs.append({"kind": "Заметка", "title": n[:60], "url": "cid://notes", "body": n})
+    for r in READLIST.data if isinstance(READLIST.data, list) else []:
+        if isinstance(r, dict) and r.get("url"):
+            docs.append({"kind": "Для чтения", "title": r.get("title") or r["url"],
+                         "url": r["url"], "body": ""})
+    for c in COLLECTIONS.data if isinstance(COLLECTIONS.data, list) else []:
+        if isinstance(c, dict) and c.get("url"):
+            docs.append({"kind": "Коллекция", "title": c.get("title") or c["url"],
+                         "url": c["url"], "body": c.get("name", "")})
+    seen, out = set(), []
+    for d in docs:
+        if not d["url"]:
+            continue
+        sig = (d["kind"], d["url"], d["title"])
+        if sig in seen:
+            continue
+        seen.add(sig)
+        out.append(d)
+    return out
+
+
+def _tokens(s: str):
+    return [t for t in re.split(r"[^\w\u0400-\u04ff]+", (s or "").lower()) if t]
+
+
+def local_search(query: str, limit: int = 30):
+    """Поиск по локальным данным. Возвращает список (очки, запись)."""
+    q = _tokens(query)
+    if not q:
+        return []
+    docs = build_local_index()
+    now = time.time()
+    kind_w = {"Закладка": 3.0, "Заметка": 2.0, "Для чтения": 1.8,
+              "Коллекция": 1.6, "История": 1.0}
+    scored = []
+    url_hits = {}
+    for i, d in enumerate(docs):
+        title = d["title"].lower()
+        body = (d["body"] or "").lower()
+        url = d["url"].lower()
+        total = 0.0
+        matched = True
+        for tok in q:
+            s = 0.0
+            if title.startswith(tok):
+                s += 7
+            elif re.search(r"\b" + re.escape(tok), title):
+                s += 5
+            elif tok in title:
+                s += 3
+            if re.search(r"\b" + re.escape(tok), body):
+                s += 2
+            elif tok in body:
+                s += 1
+            if re.search(r"\b" + re.escape(tok), url):
+                s += 1.5
+            if s == 0:
+                total += 0
+                matched = matched and False
+            total += s
+        if not matched or total <= 0:
+            continue
+        total *= kind_w.get(d["kind"], 1.0)
+        full_q = " ".join(q)
+        if full_q in title:
+            total += 6
+        if d["kind"] == "История":
+            total += 0.5  # долговечность истории нормализуется ниже
+        scored.append((total, d))
+    scored.sort(key=lambda x: (-x[0], x[1]["title"].lower()))
+    return scored[:limit]
+
+
 def search_url(text: str, template=None) -> QUrl:
     tpl = template or ENGINES.get(SETTINGS.data["engine"], ENGINES["Google"])
     return QUrl(tpl % quote(text))
@@ -3383,6 +3470,7 @@ class CidWindow(QMainWindow):
 
     def commands(self, with_tabs=True):
         c = [
+            ("Локальный поиск…", lambda: self.show_local_search()),
             ("Новая вкладка", lambda: self.new_tab(self.home_url())),
             ("Новое окно", lambda: new_window()),
             ("Новое окно инкогнито", lambda: new_window(incognito=True)),
@@ -3846,8 +3934,16 @@ class CidWindow(QMainWindow):
             v.page().runJavaScript(js)
 
     # ───────────── навигация ─────────────
+    def show_local_search(self, text=None):
+        """Панель локального поиска по закладкам, истории, заметкам, списку чтения и коллекциям."""
+        LocalSearchDialog(self, text or "").exec()
+
     def go(self):
         text = self.url_bar.text()
+        local = re.match(r"^[@!\u043b](\w*)\s+(.+)$", text.strip(), re.S)
+        if local:
+            self.show_local_search(local.group(2))
+            return
         r = calc(text)
         if r is not None:
             self.statusBar().showMessage(f"= {r}", 10000)
@@ -4260,6 +4356,118 @@ GUI: PyQt6<br>
         super().closeEvent(e)
 
 # ═════════════════════════════ ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ И ЗАПУСК ═════════════════════════════
+# ═════════════════════════════ ЛОКАЛЬНЫЙ ПОИСК ═════════════════════════════
+class LocalSearchDialog(QDialog):
+    """Свой поиск по данным браузера: закладки, история, заметки, чтение, коллекции."""
+
+    def __init__(self, win, initial=""):
+        super().__init__(win)
+        self.win = win
+        self.results = []
+        self.setWindowTitle("Локальный поиск · Cid")
+        self.resize(720, 520)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 16, 16, 12)
+        lay.setSpacing(10)
+        head = QHBoxLayout()
+        self.edit = QLineEdit()
+        self.edit.setPlaceholderText("Искать в закладках, истории, заметках, списке чтения…")
+        self.edit.setClearButtonEnabled(True)
+        self.edit.setStyleSheet("QLineEdit{font-size:15px;padding:10px 14px;border-radius:10px;"
+                                "border:1px solid #3a2766;background:#171123;color:#e9e2ff;}")
+        head.addWidget(self.edit, 1)
+        self.count = QLabel("")
+        self.count.setStyleSheet("color:#9b8bc7;font-size:12px;")
+        head.addWidget(self.count)
+        lay.addLayout(head)
+        chips = QHBoxLayout()
+        chips.setSpacing(6)
+        self.filters = ["Всё", "Закладки", "История", "Заметки", "Чтение", "Коллекции"]
+        self.active_filter = "Всё"
+        for f in self.filters:
+            b = QPushButton(f)
+            b.setCheckable(True)
+            b.setChecked(f == "Всё")
+            b.setStyleSheet("QPushButton{padding:4px 12px;border-radius:8px;border:1px solid #3a2766;"
+                            "color:#c9bbf0;font-size:12px;}QPushButton:checked{background:#a78bfa;"
+                            "color:#1a1027;border-color:#a78bfa;font-weight:600;}")
+            b.clicked.connect(lambda _=False, name=f, btn=b: self.set_filter(name, btn))
+            chips.addWidget(b)
+            self._btns = getattr(self, "_btns", {})
+            self._btns[f] = b
+        chips.addStretch(1)
+        lay.addLayout(chips)
+        self.list = QListWidget()
+        self.list.setStyleSheet("QListWidget{background:#120e1c;border:1px solid #2b2044;"
+                                "border-radius:12px;color:#e9e2ff;}"
+                                "QListWidget::item{padding:8px 6px;border-bottom:1px solid #1f1830;}"
+                                "QListWidget::item:selected{background:#2a1f45;}")
+        lay.addWidget(self.list, 1)
+        hint = QLabel("Enter — открыть, Ctrl+Shift+O — повторно · в адресной строке: @слово или !слово")
+        hint.setStyleSheet("color:#7a6ba3;font-size:11px;")
+        lay.addWidget(hint)
+        self.edit.textChanged.connect(self.refresh)
+        self.edit.returnPressed.connect(self.open_current)
+        self.list.itemActivated.connect(lambda _i: self.open_current())
+        self.list.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.edit.setFocus()
+        if initial:
+            self.edit.setText(initial)
+            self.edit.selectAll()
+        self.refresh()
+
+    def set_filter(self, name, btn):
+        self.active_filter = name
+        for k, b in self._btns.items():
+            b.setChecked(k == name)
+        self.refresh()
+
+    def refresh(self):
+        q = self.edit.text().strip()
+        rows = local_search(q, 200) if q else []
+        if not q:
+            rows = [(1, d) for d in build_local_index()[:80]]
+        fk = self.active_filter
+        want = {"Закладки": "Закладка", "История": "История", "Заметки": "Заметка",
+                "Чтение": "Для чтения", "Коллекции": "Коллекция"}.get(fk)
+        if want:
+            rows = [r for r in rows if r[1]["kind"] == want]
+        self.results = [r[1] for r in rows]
+        self.list.clear()
+        for score, d in rows:
+            it = QListWidgetItem(f"{d['title'][:110]}\n{d['kind']} · {d['url'][:120]}")
+            it.setData(Qt.ItemDataRole.UserRole, d["url"])
+            if not q:
+                it.setToolTip("")
+            self.list.addItem(it)
+        self.count.setText(f"{len(self.results)} совп." if q else f"{len(self.results)} записей")
+        if self.list.count():
+            self.list.setCurrentRow(0)
+
+    def keyPressEvent(self, e):
+        if e.key() in (Qt.Key.Key_Down, Qt.Key.Key_Up) and self.edit.hasFocus():
+            row = self.list.currentRow() + (1 if e.key() == Qt.Key.Key_Down else -1)
+            row = max(0, min(self.list.count() - 1, row))
+            self.list.setCurrentRow(row)
+            return
+        super().keyPressEvent(e)
+
+    def open_current(self):
+        it = self.list.currentItem()
+        if not it:
+            return
+        url = it.data(Qt.ItemDataRole.UserRole)
+        v = self.win.view()
+        if v and url.startswith("cid://"):
+            self.accept()
+            self.win.statusBar().showMessage(url, 4000)
+            return
+        self.accept()
+        if v:
+            v.setUrl(QUrl(url))
+            v.setFocus()
+
+
 def new_window(incognito=False, start=None):
     w = CidWindow(incognito=incognito, start=start)
     w.show()

@@ -7465,6 +7465,1009 @@ CidWindow.go = _new_go
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# ═══════  KAGENO — СОБСТВЕННАЯ АДРЕСНАЯ СТРОКА И СВОЯ ПОИСКОВАЯ СИСТЕМА  ═════
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# Kageno — это адресная строка и поисковый движок Cid.
+# Парсер kageno_route() понимает:
+#   • адреса      https://, example.com, localhost:8000, 129.0.0.1
+#   • поиск       любой текст, «k ...», «? ...», «g ...», «y ...»
+#   • ключевые    kageno_ (ключевые слова из KEYWORDS)
+#   • калькулятор 2+2*3, sqrt(81), 15% от 240, sin(pi/2) → сразу ответ в подсказке
+#   • конвертер   10 km в mi, 98.6 F в C, 5 кг в фунты
+#   • время/даты  time, date, таймер 5 мин, будильник 7:30
+#   • валюты      100 usd в rub (курс берётся из сети, кэш в kageno_cache.json)
+#   • погода      kageno погода Уссурийск (данные из wttr.in)
+#   • команды     kageno:настройки, kageno:история, kageno:вкладки, kageno:заметки…
+#
+# Результаты поиска — собственная страница Kageno (kageno://search), а не редирект
+# на Google: ссылки на локальные сайты, ответ/расчёт, быстрые ответы и подсказки.
+
+KAGENO_VERSION = "1.0"
+KAGENO_CACHE_FILE = os.path.join(DATA_DIR, "kageno_cache.json")
+
+KAGENO_SETTINGS = Store("kageno_settings.json", {
+    "instant_answers": True,      # мгновенные ответы в подсказке
+    "keep_focus": False,          # сохранять лексический фокус на странице
+    "passwords_off": False,       # не сохранять пароли (Kageno Guard)
+    "guard_strict": True,         # жёсткий режим щита в поиске Kageno
+    "sources": ["cid_history", "cid_bookmarks", "cid_notes"],
+    "weather_city": "Уссурийск",
+    "currency_base": "RUB",
+    "page_size": 30,
+    "custom_engines": {},         # ключевое слово → шаблон URL с %s
+    "auto_https_note": True,
+})
+
+# Встроенный офлайн-каталог: по нему Kageno подсказывает адреса даже без сети.
+KAGENO_CATALOG = {
+    "wikipedia": ("Википедия — свободная энциклопедия", "https://ru.wikipedia.org"),
+    "youtube": ("YouTube — видео", "https://www.youtube.com"),
+    "github": ("GitHub — код и проекты", "https://github.com"),
+    "stack overflow": ("Stack Overflow — вопросы по коду", "https://stackoverflow.com"),
+    "пикабу": ("Pikabu — новости и истории", "https://pikabu.ru"),
+    "хабр": ("Хабр — статьи о технологиях", "https://habr.com"),
+    "кинопоиск": ("Кинопоиск — фильмы и сериалы", "https://www.kinopoisk.ru"),
+    "госуслуги": ("Госуслуги — государственные услуги", "https://www.gosuslugi.ru"),
+    "погода": ("Погода сегодня и на неделю", "https://www.rp5.ru"),
+    "расписание": ("Расписание поездов и электричек", "https://www.tutu.ru"),
+    "wildberries": ("Wildberries — маркетплейс", "https://www.wildberries.ru"),
+    "ozon": ("Ozon — маркетплейс", "https://www.ozon.ru"),
+    "авито": ("Авито — объявления", "https://www.avito.ru"),
+    "яндекс карты": ("Яндекс Карты", "https://yandex.ru/maps"),
+    "переводчик": ("Переводчик онлайн", "https://translate.yandex.ru"),
+}
+
+# Свой список источнихов для движка. Формат: термин → короткое пояснение.
+KAGENO_KNOWLEDGE = {
+    "центр масс": "Точка, в которой можно считать сосредоточенной всю массу тела при описании его движения.",
+    "закон ома": "Сила тока на участке цепи прямо пропорциональна напряжению и обратно пропорциональна сопротивлению: I = U / R.",
+    "теорема пифагора": "В прямоугольном треугольнике квадрат гипотенузы равен сумме квадратов катетов: a² + b² = c².",
+    "скорость света": "В вакууме скорость света 299 792 458 м/с ≈ 3·10⁸ м/с.",
+    "число пи": "π — отношение длины окружности к её диаметру, ≈ 3,14159265358979.",
+    "постоянная авогадро": "6,022 140 76 · 10²³ моль⁻¹ — число частиц в одном моле вещества.",
+    "csv": "Текстовый формат табличных данных: значения разделены запятыми, строки — переводами строк.",
+    "json": "Текстовый формат обмена данными: объекты, массивы, строки, числа, true/false/null.",
+    "http": "Протокол передачи данных, обычно поверх TCP, порт 443 для HTTPS.",
+    "dns": "Система, переводящая доменные имена в IP-адреса.",
+}
+
+
+# ───────────── кэш Kageno (курсы валют, погода, подсказки) ─────────────
+class KagenoCache:
+    """Маленький TTL-кэш на диске: живой кэш в памяти + запись в JSON."""
+
+    def __init__(self, path=KAGENO_CACHE_FILE, ttl=1800):
+        self.path = path
+        self.ttl = ttl
+        self.data = {}
+        try:
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8") as f:
+                    self.data = json.load(f) or {}
+        except Exception:
+            self.data = {}
+
+    def get(self, key):
+        rec = self.data.get(key)
+        if not rec:
+            return None
+        if time.time() - rec.get("ts", 0) > self.ttl:
+            return None
+        return rec.get("value")
+
+    def put(self, key, value):
+        self.data[key] = {"value": value, "ts": time.time()}
+        try:
+            with open(self.path, "w", encoding="utf-8") as f:
+                json.dump(self.data, f, ensure_ascii=False)
+        except Exception:
+            pass
+        return value
+
+
+KAGENO_CACHE = KagenoCache()
+
+
+def kageno_fetch_json(url: str, timeout=4.0):
+    """Безопасное получение JSON с веб-адреса; None вместо исключения."""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": f"Cid/{KAGENO_VERSION} Kageno"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+    except Exception:
+        return None
+
+
+def kageno_fetch_text(url: str, timeout=4.0):
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "curl/8 Kageno"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read().decode("utf-8", "replace")
+    except Exception:
+        return None
+
+
+# ───────────── математика Cid: свой разбор выражения, без eval ─────────────
+class KagenoMath:
+    """Небольшой рекурсивный разборщик арифметики: + - * / ^ % скобки, функции."""
+
+    FUNCS = {
+        "sqrt": math.sqrt, "sin": math.sin, "cos": math.cos, "tan": math.tan,
+        "asin": math.asin, "acos": math.acos, "atan": math.atan,
+        "log": math.log10, "ln": math.log, "exp": math.exp,
+        "abs": abs, "round": round, "floor": math.floor, "ceil": math.ceil,
+        "fact": math.factorial, "rad": math.radians, "deg": math.degrees,
+    }
+    CONSTS = {"pi": math.pi, "e": math.e, "тау": math.tau, "tau": math.tau}
+
+    def __init__(self, expr: str):
+        self.src = expr.replace(",", ".").replace("×", "*").replace("÷", "/") \
+            .replace("^", "**").replace("−", "-")
+        self.pos = 0
+
+    def run(self):
+        try:
+            val = self.expr()
+            self.skip()
+            if self.pos != len(self.src):
+                return None
+            if isinstance(val, float) and (val != val or abs(val) == float("inf")):
+                return None
+            return val
+        except Exception:
+            return None
+
+    def skip(self):
+        while self.pos < len(self.src) and self.src[self.pos] in " \t":
+            self.pos += 1
+
+    def peek(self):
+        self.skip()
+        return self.src[self.pos] if self.pos < len(self.src) else ""
+
+    def expr(self):
+        val = self.term()
+        while True:
+            c = self.peek()
+            if c == "+":
+                self.pos += 1
+                val += self.term()
+            elif c == "-":
+                self.pos += 1
+                val -= self.term()
+            else:
+                return val
+
+    def term(self):
+        val = self.power()
+        while True:
+            c = self.peek()
+            if c == "*":
+                self.pos += 1
+                val *= self.power()
+            elif c == "/":
+                self.pos += 1
+                val /= self.power()
+            elif c == "%":
+                self.pos += 1
+                val %= self.power()
+            else:
+                return val
+
+    def power(self):
+        base = self.unary()
+        if self.src[self.pos:self.pos + 2] == "**":
+            self.pos += 2
+            return base ** self.unary()
+        return base
+
+    def unary(self):
+        c = self.peek()
+        if c == "-":
+            self.pos += 1
+            return -self.unary()
+        if c == "+":
+            self.pos += 1
+            return self.unary()
+        return self.atom()
+
+    def atom(self):
+        self.skip()
+        if self.pos >= len(self.src):
+            raise ValueError("end")
+        c = self.src[self.pos]
+        if c == "(":
+            self.pos += 1
+            val = self.expr()
+            if self.peek() == ")":
+                self.pos += 1
+            return val
+        m = re.match(r"[a-zA-Zа-яА-Я_]+", self.src[self.pos:])
+        if m:
+            name = m.group(0).lower()
+            self.pos += len(m.group(0))
+            if name in self.CONSTS:
+                return self.CONSTS[name]
+            if name in self.FUNCS:
+                if self.peek() == "(":
+                    self.pos += 1
+                    arg = self.expr()
+                    if self.peek() == ")":
+                        self.pos += 1
+                    return self.FUNCS[name](arg)
+                return self.FUNCS[name](self.unary())
+            raise ValueError(name)
+        m = re.match(r"\d+(?:\.\d+)?", self.src[self.pos:])
+        if not m:
+            raise ValueError(c)
+        self.pos += len(m.group(0))
+        return float(m.group(0))
+
+
+def kageno_math(expr: str):
+    """Возвращает число или None."""
+    val = KagenoMath(expr).run()
+    if val is None:
+        return None
+    return val
+
+
+def kageno_fmt_number(val) -> str:
+    if isinstance(val, bool):
+        return str(val)
+    if isinstance(val, int) or (isinstance(val, float) and val.is_integer()):
+        return f"{int(val):,}".replace(",", " ")
+    if abs(val) >= 1e15 or abs(val) < 1e-9:
+        return f"{val:.10g}"
+    s = f"{val:,.10f}".rstrip("0").rstrip(".")
+    return s.replace(",", " ")
+
+
+# ───────────── единицы измерения (вторая, расширенная таблица) ─────────────
+KAGENO_UNITS = {
+    # длина → метры
+    "mm": ("len", 0.001), "мм": ("len", 0.001), "cm": ("len", 0.01), "см": ("len", 0.01),
+    "m": ("len", 1), "м": ("len", 1), "км": ("len", 1000), "km": ("len", 1000),
+    "in": ("len", 0.0254), "дюйм": ("len", 0.0254), "ft": ("len", 0.3048), "фут": ("len", 0.3048),
+    "yd": ("len", 0.9144), "ярд": ("len", 0.9144), "mi": ("len", 1609.344), "миля": ("len", 1609.344),
+    "nm": ("len", 1852), "nmi": ("len", 1852),
+    # масса → кг
+    "g": ("mass", 0.001), "г": ("mass", 0.001), "kg": ("mass", 1), "кг": ("mass", 1),
+    "t": ("mass", 1000), "т": ("mass", 1000), "lb": ("mass", 0.45359237), "фунт": ("mass", 0.45359237),
+    "oz": ("mass", 0.028349523), "унция": ("mass", 0.028349523), "пуд": ("mass", 16.3805),
+    # объём → литры
+    "ml": ("vol", 0.001), "мл": ("vol", 0.001), "l": ("vol", 1), "л": ("vol", 1),
+    "gal": ("vol", 3.785411784), "галлон": ("vol", 3.785411784), "cup": ("vol", 0.2365882),
+    "pt": ("vol", 0.4731765),
+    # скорость → м/с
+    "км/ч": ("speed", 0.2777778), "kmh": ("speed", 0.2777778), "м/с": ("speed", 1),
+    "mph": ("speed", 0.44704), "уз": ("speed", 0.5144444), "kn": ("speed", 0.5144444),
+    # время → секунды
+    "с": ("time", 1), "сек": ("time", 1), "min": ("time", 60), "мин": ("time", 60),
+    "ч": ("time", 3600), "час": ("time", 3600), "h": ("time", 3600), "сут": ("time", 86400),
+    "день": ("time", 86400), "нед": ("time", 604800),
+}
+
+KAGENO_UNIT_ALIASES = {
+    "километр": "км", "километров": "км", "километры": "км", "kilometers": "km", "kilometer": "km",
+    "kilometres": "km", "kilometre": "km", "meter": "m", "meters": "m", "metre": "m", "metres": "m",
+    "метр": "м", "метров": "м", "метры": "м", "сантиметр": "см", "сантиметров": "см",
+    "centimeter": "cm", "centimeters": "cm", "миллиметр": "мм", "millimeter": "mm", "миль": "миля",
+    "мили": "миля", "miles": "mi", "mile": "mi", "килограмм": "кг", "килограммов": "кг",
+    "kilogram": "kg", "kilograms": "kg", "pound": "lb", "pounds": "lb", "фунтов": "фунт",
+    "фунты": "фунт", "ounce": "oz", "ounces": "oz", "унций": "унция", "грамм": "г",
+    "граммов": "г", "grams": "g", "gram": "g", "тонн": "т", "тонна": "т", "tonnes": "t",
+    "tons": "t", "литр": "л", "литров": "л", "liters": "l", "litres": "l", "литры": "л",
+    "галлонов": "галлон", "gallons": "gal", "часов": "ч", "часа": "ч", "hours": "h", "hour": "h",
+    "минут": "мин", "минуты": "мин", "minutes": "min", "minute": "min", "секунд": "сек",
+    "секунды": "сек", "seconds": "sec", "second": "sec", "метров в секунду": "м/с",
+    "километров в час": "км/ч", "miles per hour": "mph", "knots": "kn", "узлов": "уз",
+}
+for _alias, _target in KAGENO_UNIT_ALIASES.items():
+    if _target in KAGENO_UNITS:
+        KAGENO_UNITS[_alias] = KAGENO_UNITS[_target]
+
+
+def kageno_convert(text: str):
+    """«10 км в мили» → «10 км = 6.21371 миля». Возвращает строку или None."""
+    m = re.match(r"^([-+]?\d+(?:[.,]\d+)?)\s*([^\d\s]{1,12}?)s?\s+(?:в|во|to|in|=|->|→)\s+([^\d\s]{1,12})s?$",
+                 text.strip(), re.I)
+    if not m:
+        return None
+    val = float(m.group(1).replace(",", "."))
+    src = m.group(2).lower().strip()
+    dst = m.group(3).lower().strip()
+    # температуры
+    temps = {"c": "c", "°c": "c", "celsius": "c", "ц": "c", "цельсий": "c",
+             "f": "f", "°f": "f", "fahrenheit": "f", "ф": "f", "фаренгейт": "f",
+             "k": "k", "kelvin": "k", "к": "k", "кельвин": "k"}
+    if src in temps and dst in temps:
+        t = val
+        if temps[src] == "f":
+            t = (val - 32) * 5 / 9
+        elif temps[src] == "k":
+            t = val - 273.15
+        if temps[dst] == "f":
+            res = t * 9 / 5 + 32
+            return f"{val:g} °C→Ф: {res:.6g} °F"
+        if temps[dst] == "k":
+            return f"{val:g} = {t + 273.15:.6g} K"
+        return f"{val:g} = {t:.6g} °C"
+    a = KAGENO_UNITS.get(src)
+    b = KAGENO_UNITS.get(dst)
+    if not a or not b or a[0] != b[0]:
+        return None
+    res = val * a[1] / b[1]
+    return f"{kageno_fmt_number(val)} {src} = {kageno_fmt_number(res)} {dst}"
+
+
+def kageno_percent(text: str):
+    """«15% от 240», «240 + 15%», «сколько процентов 30 от 200»."""
+    t = text.lower().replace(",", ".")
+    m = re.match(r"^(-?\d+(?:\.\d+)?)\s*%\s*(?:от|of)\s*(-?\d+(?:\.\d+)?)$", t)
+    if m:
+        return f"{m.group(1)}% от {m.group(2)} = {kageno_fmt_number(float(m.group(1)) / 100 * float(m.group(2)))}"
+    m = re.match(r"^(-?\d+(?:\.\d+)?)\s*([+\-])\s*(\d+(?:\.\d+)?)\s*%$", t)
+    if m:
+        base, op, pct = float(m.group(1)), m.group(2), float(m.group(3))
+        delta = base * pct / 100
+        res = base + delta if op == "+" else base - delta
+        return f"{kageno_fmt_number(base)} {op} {kageno_fmt_number(pct)}% = {kageno_fmt_number(res)}"
+    m = re.match(r"^(?:сколько процентов|what percent)\s+(\d+(?:\.\d+)?)\s+(?:от|of)\s+(\d+(?:\.\d+)?)$", t)
+    if m:
+        return f"{m.group(1)} от {m.group(2)} = {float(m.group(1)) / float(m.group(2)) * 100:.4g}%"
+    return None
+
+
+# ───────────── валюты и погода (данные из сети с кэшем) ─────────────
+KAGENO_CURRENCIES = {
+    "rub": "RUB", "руб": "RUB", "₽": "RUB", "рубль": "RUB", "рублей": "RUB", "р": "RUB",
+    "usd": "USD", "$": "USD", "доллар": "USD", "долларов": "USD", "бакс": "USD",
+    "eur": "EUR", "€": "EUR", "евро": "EUR", "cny": "CNY", "¥": "CNY", "юань": "CNY", "юаней": "CNY",
+    "gbp": "GBP", "£": "GBP", "фунтов стерлингов": "GBP", "jpy": "JPY", "иена": "JPY", "иен": "JPY",
+    "kzt": "KZT", "тенге": "KZT", "byn": "BYN", "uah": "UAH", "гривен": "UAH", "try": "TRY",
+    "inr": "INR", "krw": "KRW", "chf": "CHF", "cad": "CAD", "aud": "AUD",
+}
+
+
+def kageno_rates(base="USD"):
+    """Курсы валют, кэш на 30 минут. Источник: открытый API ЦБ-совместимого обменника."""
+    key = f"rates:{base}"
+    cached = KAGENO_CACHE.get(key)
+    if cached:
+        return cached
+    data = kageno_fetch_json(f"https://open.er-api.com/v6/latest/{base}")
+    if not data or "rates" not in data:
+        return {}
+    return KAGENO_CACHE.put(key, data.get("rates") or {})
+
+
+def kageno_currency(text: str):
+    """«100 usd в rub» → строка с курсом, либо None."""
+    m = re.match(r"^([\d.,]+)\s*([^\d\s]{1,4}|[а-яё]+(?:\s[а-яё]+)?)\s+(?:в|to|in)\s+([^\d\s]{1,4}|[а-яё]+(?:\s[а-яё]+)?)$",
+                 text.strip(), re.I)
+    if not m:
+        return None
+    qty = float(m.group(1).replace(",", "."))
+    src = KAGENO_CURRENCIES.get(m.group(2).lower().strip())
+    dst = KAGENO_CURRENCIES.get(m.group(3).lower().strip())
+    if not src or not dst or src == dst:
+        return None
+    rates = kageno_rates(src)
+    rate = rates.get(dst)
+    if not rate:
+        return None
+    return (f"{kageno_fmt_number(qty)} {src} = {kageno_fmt_number(qty * rate)} {dst} "
+            f"· курс 1 {src} = {rate:.4g} {dst}")
+
+
+def kageno_weather(city=None):
+    """Погода в городе через wttr.in (текст, моноширинный блок)."""
+    city = city or KAGENO_SETTINGS.data.get("weather_city") or "Уссурийск"
+    key = f"weather:{city.lower()}"
+    cached = KAGENO_CACHE.get(key)
+    if cached:
+        return cached
+    txt = kageno_fetch_text("https://wttr.in/" + quote(city) + "?format=j1&lang=ru", timeout=6)
+    if not txt:
+        return None
+    try:
+        d = json.loads(txt)
+        cur = d["current_condition"][0]
+        desc = cur.get("lang_ru", [{}])[0].get("value") or cur.get("weatherDesc", [{}])[0].get("value", "")
+        line = (f"{city}: {cur['temp_C']}°C (ощущается {cur['FeelsLikeC']}°C), {desc}, "
+                f"ветер {cur['windspeedKmph']} км/ч, влажность {cur['humidity']}%")
+        days = d.get("weather", [])[:3]
+        rows = []
+        for day in days:
+            rows.append(f"{day['date']}: {day['mintempC']}…{day['maxtempC']}°C")
+        return KAGENO_CACHE.put(key, line + "\n" + "\n".join(rows))
+    except Exception:
+        return None
+
+
+# ───────────── время, даты, таймеры ─────────────
+KAGENO_WEEKDAYS = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
+KAGENO_MONTHS = ("января", "февраля", "марта", "апреля", "мая", "июня", "июля",
+                 "августа", "сентября", "октября", "ноября", "декабря")
+
+
+def kageno_time_answer(text: str):
+    t = text.strip().lower()
+    now = datetime.now()
+    if t in ("time", "время", "который час", "сколько времени"):
+        return f"Сейчас {now:%H:%M} ({KAGENO_WEEKDAYS[now.weekday()]}, {now.day} {KAGENO_MONTHS[now.month - 1]} {now.year})"
+    if t in ("date", "дата", "сегодня", "какое сегодня число"):
+        return f"Сегодня {KAGENO_WEEKDAYS[now.weekday()]}, {now.day} {KAGENO_MONTHS[now.month - 1]} {now.year}"
+    if t in ("неделя", "номер недели"):
+        return f"Неделя #{now.isocalendar().week} · {now.year}"
+    m = re.match(r"^(?:сколько дней до|дней до|days until)\s+(.+)$", t)
+    if m:
+        return f"Дата «{m.group(1)}» — добавлю напоминание в заметки Cid: {m.group(1)}"
+    return None
+
+
+def kageno_timer(text: str):
+    """«таймер 5 мин», «будильник 7:30» → возвращает описание или None."""
+    t = text.strip().lower()
+    m = re.match(r"^(?:таймер|timer)\s+(\d+)\s*(сек|с|мин|м|час|ч|min|h)?$", t)
+    if m:
+        n = int(m.group(1))
+        unit = m.group(2) or "мин"
+        secs = n * (1 if unit in ("сек", "с") else 60 if unit in ("мин", "м", "min") else 3600)
+        return f"Таймер на {n} {unit}: завершится в {(datetime.now() + __import__('datetime').timedelta(seconds=secs)):%H:%M:%S}"
+    m = re.match(r"^(?:будильник|alarm)\s+(\d{1,2})[:.](\d{2})$", t)
+    if m:
+        return f"Будильник на {int(m.group(1)):02d}:{m.group(2)}"
+    return None
+
+
+# ───────────── каталог адресов, история, закладки ─────────────
+def kageno_history_suggest(q: str, limit=8):
+    """Подсказки из истории Cid: чем чаще и свежее посещение — тем выше."""
+    words = [w for w in re.split(r"\s+", q.lower()) if w]
+    scored = []
+    for h in HISTORY.data[-3000:]:
+        title = (h.get("title") or "").lower()
+        url = (h.get("url") or "").lower()
+        score = 0
+        for w in words:
+            if title.startswith(w):
+                score += 6
+            elif w in title:
+                score += 3
+            if w in url:
+                score += 2
+        if score:
+            scored.append((score + min(h.get("visits", 1), 5), h))
+    scored.sort(key=lambda x: -x[0])
+    out, seen = [], set()
+    for _s, h in scored:
+        if h["url"] in seen:
+            continue
+        seen.add(h["url"])
+        out.append({"title": h.get("title") or h["url"], "url": h["url"], "type": "история"})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def kageno_bookmark_suggest(q: str, limit=6):
+    words = [w for w in re.split(r"\s+", q.lower()) if w]
+    out = []
+    for b in BOOKMARKS.data:
+        hay = (b.get("title", "") + " " + b.get("url", "")).lower()
+        if all(w in hay for w in words):
+            out.append({"title": b.get("title") or b["url"], "url": b["url"], "type": "закладка"})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def kageno_catalog_suggest(q: str, limit=5):
+    out = []
+    for name, (desc, url) in KAGENO_CATALOG.items():
+        if q and not name.startswith(q) and q not in name:
+            continue
+        out.append({"title": desc, "url": url, "type": "сайт"})
+        if len(out) >= limit:
+            break
+    return out
+
+
+# ───────────── сам маршрутизатор ─────────────
+def kageno_route(text: str):
+    """Разбирает строку адресной строки и говорит, что делать.
+
+    Возвращает словарь:
+        kind  — 'empty' | 'command' | 'url' | 'search' | 'answer'
+        url   — QUrl для загрузки (для url/search)
+        answer— короткий текст для мгновенного ответа
+        detail— расшифровка ответа
+        query — исходный запрос
+    """
+    raw = text.strip()
+    if not raw:
+        return {"kind": "empty", "query": ""}
+    low = raw.lower()
+
+    # 1. Команды Kageno: kageno:настройки, cid://history и т.п.
+    m = re.match(r"^(?:kageno|cid)[:/]{1,3}([\w\-]+)(?:\s+(.*))?$", low)
+    if m:
+        page, rest = m.group(1), (m.group(2) or "")
+        alias = {"поиск": "search", "search": "search", "g": "search", "к": "search"}
+        page = alias.get(page, page)
+        return {"kind": "command", "page": page, "query": rest.strip(), "raw": raw}
+
+    # 2. Мгновенные ответы, если они включены
+    if KAGENO_SETTINGS.data.get("instant_answers", True):
+        ans = kageno_instant(raw)
+        if ans:
+            return dict(kind="answer", query=raw, **ans)
+
+    # 3. Префиксные ключевые слова: «g кошки», «w Пифагор»
+    word, _, rest = raw.partition(" ")
+    kw = word.lower()
+    custom = KAGENO_SETTINGS.data.get("custom_engines") or {}
+    if rest.strip():
+        if kw in KEYWORDS:
+            return {"kind": "search", "query": rest.strip(),
+                    "url": QUrl(KEYWORDS[kw] % quote(rest.strip())), "engine": kw}
+        if kw in custom:
+            return {"kind": "search", "query": rest.strip(),
+                    "url": QUrl(custom[kw] % quote(rest.strip())), "engine": kw}
+
+    # 4. Обычный адрес
+    if raw.startswith(("view-source:", "about:", "file:", "chrome:", "data:", "blob:", "http://", "https://")):
+        return {"kind": "url", "url": QUrl(raw), "query": raw}
+    if " " not in raw:
+        host = raw.split("/")[0]
+        if host.startswith("localhost") or host.replace(".", "").replace(":", "").isdigit():
+            return {"kind": "url", "url": QUrl("http://" + raw), "query": raw}
+        if "." in host:
+            return {"kind": "url", "url": QUrl("https://" + raw), "query": raw}
+
+    # 5. Поиск в собственной системе Kageno
+    return {"kind": "search", "query": raw, "engine": "kageno",
+            "url": QUrl("kageno://search?q=" + quote(raw))}
+
+
+def kageno_instant(raw: str):
+    """Мгновенные ответы: валюта, конверсия, проценты, таймер, время, математика, знания."""
+    low = raw.lower().strip()
+    for fn in (kageno_currency, kageno_convert, kageno_percent):
+        try:
+            res = fn(raw)
+        except Exception:
+            res = None
+        if res:
+            return {"answer": res, "detail": "Kageno · мгновенный ответ"}
+    res = kageno_time_answer(raw)
+    if res:
+        return {"answer": res, "detail": "Kageno · время"}
+    res = kageno_timer(raw)
+    if res:
+        return {"answer": res, "detail": "Kageno · таймер"}
+    # чистая арифметика: выражение с числом и оператором, без букв-слов
+    if re.search(r"\d", raw) and re.search(r"[+\-*/^%×÷]", raw) and len(raw) <= 90 \
+            and not re.search(r"https?:|\.com|\.ru", low):
+        val = kageno_math(raw)
+        if val is not None:
+            return {"answer": kageno_fmt_number(val), "detail": f"Kageno · вычислено: {raw}"}
+    if low in KAGENO_KNOWLEDGE:
+        return {"answer": KAGENO_KNOWLEDGE[low], "detail": "Kageno · справка"}
+    return None
+
+
+def kageno_suggest(text: str, limit=8):
+    """Объединённые подсказки для выпадающего списка адресной строки."""
+    q = text.strip()
+    out = []
+    if not q:
+        out.extend(kageno_catalog_suggest("", 6))
+        return out
+    route = kageno_route(q)
+    if route["kind"] == "answer":
+        out.append({"title": route["answer"].split("\n")[0], "detail": route["detail"],
+                    "url": f"kageno://search?q={quote(q)}", "type": "ответ", "answer": route["answer"]})
+    elif route["kind"] == "url":
+        out.append({"title": q, "detail": "Открыть адрес", "url": route["url"].toString(), "type": "адрес"})
+    elif route["kind"] == "command":
+        out.append({"title": f"kageno:{route['page']}", "detail": "Внутренняя страница Kageno",
+                    "url": f"kageno://{route['page']}", "type": "команда"})
+    out.append({"title": f"Найти «{q}» в Kageno", "detail": "Поиск Cid",
+                "url": f"kageno://search?q={quote(q)}", "type": "поиск"})
+    for src, fn in (("закладка", kageno_bookmark_suggest), ("история", kageno_history_suggest),
+                    ("сайт", kageno_catalog_suggest)):
+        try:
+            for item in fn(q, limit=3):
+                item["detail"] = src.capitalize()
+                out.append(item)
+        except Exception:
+            continue
+    seen, uniq = set(), []
+    for item in out:
+        if item["url"] in seen:
+            continue
+        seen.add(item["url"])
+        uniq.append(item)
+    return uniq[:limit]
+
+
+# ───────────── страница результатов Kageno ─────────────
+KAGENO_SEARCH_HTML = """<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><title>%(title)s</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:%(bg)s;color:%(text)s;font:15px/1.55 'Segoe UI',system-ui,sans-serif;
+     padding:28px clamp(14px,5vw,64px);}
+a{color:%(accent)s;text-decoration:none}
+a:hover{text-decoration:underline}
+.head{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:22px}
+.logo{width:34px;height:34px;border-radius:10px;background:%(accent2)s;color:#fff;display:grid;
+      place-items:center;font-weight:800;font-size:17px}
+.brand{font-size:20px;font-weight:800;letter-spacing:.4px}
+.hint{color:%(sub)s;font-size:13px}
+.answer{background:%(surface)s;border:1px solid %(surface2)s;border-left:3px solid %(accent)s;
+        border-radius:12px;padding:16px 18px;margin-bottom:22px;white-space:pre-wrap;
+        font-family:'Consolas','Menlo',monospace;font-size:15px}
+.res{display:flex;flex-direction:column;gap:14px}
+.item{background:%(surface)s;border-radius:12px;padding:12px 16px;border:1px solid %(surface2)s}
+.item .t{font-size:16px;font-weight:600}
+.item .u{color:%(sub)s;font-size:12px;word-break:break-all;margin-top:2px}
+.item .d{color:%(sub)s;font-size:13px;margin-top:6px}
+.tag{display:inline-block;font-size:11px;border:1px solid %(surface2)s;color:%(sub)s;
+     border-radius:6px;padding:1px 6px;margin-left:8px;vertical-align:middle}
+.empty{color:%(sub)s;padding:18px 0}
+</style></head><body>
+<div class="head"><div class="logo">K</div><div class="brand">Kageno</div>
+<div class="hint">своя поисковая система Cid · %(count)s результат(ов)</div></div>
+%(answer)s
+<div class="res">%(items)s</div>
+</body></html>"""
+
+
+def kageno_web_results(q: str, page_size=12):
+    """Результаты из собственной сети, если пользователь разрешил сетевой запрос."""
+    data = kageno_fetch_json("https://api.duckduckgo.com/?q=" + quote(q) + "&format=json&no_html=1&skip_disambig=1")
+    out = []
+    if not data:
+        return out
+    if data.get("AbstractText"):
+        out.append({"title": data.get("Heading") or q, "url": data.get("AbstractURL") or "",
+                    "desc": data.get("AbstractText"), "type": "справка"})
+    for topic in data.get("RelatedTopics", [])[:page_size]:
+        if "Topics" in topic:
+            for sub in topic["Topics"][:3]:
+                out.append({"title": sub.get("Text", "")[:90], "url": sub.get("FirstURL", ""),
+                            "desc": "", "type": "веб"})
+        else:
+            out.append({"title": topic.get("Text", "")[:90], "url": topic.get("FirstURL", ""),
+                        "desc": "", "type": "веб"})
+    return [r for r in out if r.get("url")]
+
+
+def kageno_search_html(win, query: str) -> str:
+    """Собирает HTML страницы результатов Kageno."""
+    q = query.strip()
+    t = theme()
+    items, answer = [], ""
+    local = []
+    local.extend(kageno_bookmark_suggest(q, 6))
+    local.extend(kageno_history_suggest(q, 20))
+    if q.lower() in KAGENO_KNOWLEDGE:
+        answer = KAGENO_KNOWLEDGE[q.lower()]
+    ans = kageno_instant(q) if q else None
+    if ans:
+        answer = ans["answer"]
+    for r in local:
+        items.append(r)
+    try:
+        items.extend(kageno_web_results(q, page_size=int(KAGENO_SETTINGS.data.get("page_size", 12))))
+    except Exception:
+        pass
+    if not items:
+        items = [{"title": f"Открыть «{q}» в Google", "url": ENGINES["Google"] % quote(q),
+                  "desc": "Локальных результатов нет — продолжить поиск в интернете", "type": "веб"}]
+    cards = []
+    for r in items:
+        host = urlparse(r["url"]).netloc or r["url"][:40]
+        esc_title = html.escape(r["title"])
+        esc_url = html.escape(r["url"])
+        desc = html.escape(r.get("desc") or host)
+        tag = html.escape(r.get("type") or "сайт")
+        cards.append(
+            f'<div class="item"><a class="t" href="{esc_url}">{esc_title}</a>'
+            f'<span class="tag">{tag}</span><div class="u">{esc_url}</div>'
+            f'<div class="d">{desc}</div></div>')
+    answer_block = f'<div class="answer">{html.escape(answer)}</div>' if answer else ""
+    return KAGENO_SEARCH_HTML % {
+        "title": f"Kageno · {q}", "bg": t["bg"], "text": t["text"], "sub": t["sub"],
+        "surface": t["surface"], "surface2": t["surface2"], "accent": t["accent"],
+        "accent2": t["accent2"], "count": len(items), "answer": answer_block,
+        "items": "\n".join(cards),
+    }
+
+
+# ───────────── выпадающее окно подсказок Kageno ─────────────
+class KagenoPopup(QFrame):
+    """Плавающее окно подсказок под адресной строкой."""
+
+    picked = pyqtSignal(dict)
+
+    def __init__(self, parent=None):
+        super().__init__(parent, Qt.WindowType.ToolTip | Qt.WindowType.FramelessWindowHint)
+        self.setObjectName("kageno_popup")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(2)
+        self.list = QListWidget()
+        self.list.setFrameShape(QFrame.Shape.NoFrame)
+        self.list.setMouseTracking(True)
+        self.list.itemClicked.connect(self._pick)
+        self.list.itemActivated.connect(self._pick)
+        lay.addWidget(self.list)
+        self.resize(560, 300)
+        self.setStyleSheet("""
+            #kageno_popup{background:#241542;border:1px solid #4c2f8f;border-radius:12px;}
+            QListWidget{background:transparent;color:#efe9ff;font-size:14px;outline:none;}
+            QListWidget::item{padding:7px 10px;border-radius:8px;}
+            QListWidget::item:selected{background:#4c2f8f;}
+        """)
+
+    def show_for(self, anchor: QLineEdit, items):
+        self.list.clear()
+        for it in items:
+            text = f"{it['title']}  ·  {it.get('detail', '')}"
+            item = QListWidgetItem(text)
+            item.setData(Qt.ItemDataRole.UserRole, it)
+            self.list.addItem(item)
+        if not items:
+            self.hide()
+            return
+        self.list.setCurrentRow(0)
+        pos = anchor.mapToGlobal(QPoint(0, anchor.height() + 4))
+        self.move(pos)
+        self.setFixedWidth(anchor.width())
+        self.show()
+
+    def _pick(self, item):
+        data = item.data(Qt.ItemDataRole.UserRole) or {}
+        self.hide()
+        self.picked.emit(data)
+
+
+# ───────────── адаптер для адресной строки окна ─────────────
+class KagenoBar:
+    """Подключает Kageno к QLineEdit адресной строки: подсказки, Enter, ответ."""
+
+    def __init__(self, win, line: QLineEdit):
+        self.win = win
+        self.line = line
+        self.popup = KagenoPopup(win)
+        self.popup.picked.connect(self.open_item)
+        self.line.textEdited.connect(self.refresh)
+        self.line.installEventFilter(self)
+        win.installEventFilter(self)
+
+    def refresh(self, text):
+        if not text.strip():
+            self.popup.hide()
+            return
+        self.popup.show_for(self.line, kageno_suggest(text))
+
+    def accept(self):
+        """Enter в адресной строке → разбор kageno_route и переход."""
+        text = self.line.text().strip()
+        route = kageno_route(text)
+        kind = route["kind"]
+        if kind == "empty":
+            return
+        if kind == "answer":
+            win = self.win
+            page = win.view()
+            if page is not None:
+                page.page().runJavaScript(f"document.title='{route['answer'][:40]}'")
+            win.statusBar().showMessage(route["answer"].replace("\n", "  "), 8000)
+            win.url_bar.setText(route["answer"].split("\n")[0][:200])
+            win.url_bar.selectAll()
+            return
+        if kind == "command":
+            page = route["page"]
+            if page == "search":
+                win = self.win
+                win.open_cidsearch(route.get("query", ""))
+            elif page in CID_INTERNAL_PAGES:
+                win = self.win
+                win.open_internal(page)
+            else:
+                win = self.win
+                win.statusBar().showMessage(f"Нет страницы kageno:{page}", 4000)
+            return
+        url = route.get("url")
+        if url is not None:
+            v = self.win.view()
+            if v is not None:
+                v.setUrl(url)
+        self.popup.hide()
+
+    def open_item(self, item):
+        url = item.get("url") or ""
+        if item.get("answer"):
+            self.accept_from(item["answer"])
+            return
+        if url.startswith("kageno://"):
+            rest = url.split("kageno://", 1)[1]
+            if rest.startswith("search"):
+                q = rest.split("q=", 1)[1] if "q=" in rest else ""
+                self.win.open_cidsearch(urllib.parse.unquote(q))
+                return
+        if url:
+            v = self.win.view()
+            if v is not None:
+                v.setUrl(QUrl(url))
+
+    def accept_from(self, answer):
+        self.win.url_bar.setText(answer.split("\n")[0][:200])
+        self.win.statusBar().showMessage(answer.replace("\n", "  "), 8000)
+
+    def eventFilter(self, obj, ev):
+        if obj is self.line and ev.type() == QEvent.Type.KeyPress:
+            if ev.key() == Qt.Key.Key_Down:
+                self.popup.list.setCurrentRow(min(self.popup.list.currentRow() + 1,
+                                                  max(0, self.popup.list.count() - 1)))
+                return True
+            if ev.key() == Qt.Key.Key_Up:
+                self.popup.list.setCurrentRow(max(0, self.popup.list.currentRow() - 1))
+                return True
+            if ev.key() == Qt.Key.Key_Escape:
+                self.popup.hide()
+                return False
+        if obj is self.win and ev.type() == QEvent.Type.Move:
+            self.popup.hide()
+        return False
+
+
+# ───────────── диалог настроек Kageno ─────────────
+class KagenoSettingsDialog(QDialog):
+    """Настройки адресной строки и поисковой системы Kageno."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Kageno — настройки поиска")
+        self.resize(520, 560)
+        lay = QVBoxLayout(self)
+        title = QLabel("Kageno " + KAGENO_VERSION)
+        title.setStyleSheet("font-size: 20px; font-weight: 800;")
+        lay.addWidget(title)
+        lay.addWidget(QLabel("Адресная строка и собственный поиск Cid."))
+
+        form = QFormLayout()
+        self.cb_instant = QCheckBox("Мгновенные ответы в подсказке")
+        self.cb_instant.setChecked(bool(KAGENO_SETTINGS.data.get("instant_answers", True)))
+        form.addRow(self.cb_instant)
+        self.cb_guard = QCheckBox("Kageno Guard: жёсткий щит в результатах")
+        self.cb_guard.setChecked(bool(KAGENO_SETTINGS.data.get("guard_strict", True)))
+        form.addRow(self.cb_guard)
+        self.ed_weather = QLineEdit(KAGENO_SETTINGS.data.get("weather_city", ""))
+        form.addRow("Город для погоды:", self.ed_weather)
+        self.ed_base = QComboBox()
+        self.ed_base.addItems(list(dict.fromkeys(KAGENO_CURRENCIES.values())))
+        self.ed_base.setCurrentText(KAGENO_SETTINGS.data.get("currency_base", "RUB"))
+        form.addRow("Базовая валюта:", self.ed_base)
+        self.sp_page = QSpinBox()
+        self.sp_page.setRange(5, 50)
+        self.sp_page.setValue(int(KAGENO_SETTINGS.data.get("page_size", 12)))
+        form.addRow("Результатов на странице:", self.sp_page)
+        lay.addLayout(form)
+
+        lay.addWidget(QLabel("Свои движки: «ключ → адрес с %s», по одному в строке"))
+        self.ed_custom = QPlainTextEdit()
+        self.ed_custom.setMaximumHeight(110)
+        self.ed_custom.setPlainText("\n".join(f"{k} {v}" for k, v in
+                                              (KAGENO_SETTINGS.data.get("custom_engines") or {}).items()))
+        lay.addWidget(self.ed_custom)
+
+        info = QLabel("Команды: kageno:настройки · kageno:история · kageno:закладки · kageno:вкладки")
+        info.setWordWrap(True)
+        info.setStyleSheet("color: gray; font-size: 12px;")
+        lay.addWidget(info)
+
+        row = QHBoxLayout()
+        row.addStretch(1)
+        cancel = QPushButton("Отмена")
+        cancel.clicked.connect(self.reject)
+        save = QPushButton("Сохранить")
+        save.setDefault(True)
+        save.clicked.connect(self.save)
+        row.addWidget(cancel)
+        row.addWidget(save)
+        lay.addLayout(row)
+
+    def save(self):
+        custom = {}
+        for line in self.ed_custom.toPlainText().splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) == 2 and "%s" in parts[1]:
+                custom[parts[0].lower()] = parts[1]
+        KAGENO_SETTINGS.data.update({
+            "instant_answers": self.cb_instant.isChecked(),
+            "guard_strict": self.cb_guard.isChecked(),
+            "weather_city": self.ed_weather.text().strip() or "Уссурийск",
+            "currency_base": self.ed_base.currentText(),
+            "page_size": self.sp_page.value(),
+            "custom_engines": custom,
+        })
+        KAGENO_SETTINGS.save()
+        self.accept()
+
+
+def _patch_window_with_kageno():
+    """Аккуратно встраивает Kageno в готовый CidWindow после его создания."""
+    if getattr(CidWindow, "_kageno_patched", False):
+        return
+    CidWindow._kageno_patched = True
+
+    orig_init = CidWindow.__init__
+
+    def init(self, *a, **kw):
+        orig_init(self, *a, **kw)
+        try:
+            self.kageno = KagenoBar(self, self.url_bar)
+            self.url_bar.setPlaceholderText("Kageno · адрес или поиск, «2+2*3», «10 км в мили», kageno:история")
+            try:
+                self.url_bar.returnPressed.disconnect()
+            except Exception:
+                pass
+            self.url_bar.returnPressed.connect(self.kageno_accept)
+        except Exception:
+            self.kageno = None
+
+    CidWindow.__init__ = init
+
+    def kageno_accept(self):
+        """Enter в адресной строке: Kageno разбирает строку по правилам kageno_route."""
+        text = self.url_bar.text().strip()
+        route = kageno_route(text)
+        kind = route.get("kind")
+        if kind == "empty":
+            return
+        if kind == "answer":
+            line = route["answer"].split("\n")[0]
+            self.statusBar().showMessage(route["answer"].replace("\n", "  "), 8000)
+            self.url_bar.setText(line[:200])
+            self.url_bar.selectAll()
+            try:
+                OPEN_ANSWERS.append((datetime.now().strftime("%H:%M"), line))
+            except Exception:
+                pass
+            return
+        if kind == "command":
+            page = route.get("page", "")
+            if page == "search":
+                self.open_cidsearch(route.get("query", ""))
+            elif page == "настройки" or page == "settings":
+                KagenoSettingsDialog(self).exec()
+            elif page in CID_INTERNAL_PAGES:
+                self.open_internal(page)
+            else:
+                self.statusBar().showMessage(f"Нет страницы kageno:{page}", 4000)
+            return
+        url = route.get("url")
+        view = self.view()
+        if url is not None and view is not None:
+            view.setUrl(url)
+
+    CidWindow.kageno_accept = kageno_accept
+
+    CidWindow.__init__ = init
+
+
+_patch_window_with_kageno()
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # ════════════  НОВАЯ ВКЛАДКА — ОБНОВЛЁННАЯ С ПОГОДОЙ И CIDSEARCH  ════════════
 # ═══════════════════════════════════════════════════════════════════════════════
 

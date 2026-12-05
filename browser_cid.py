@@ -34,7 +34,9 @@ Brave    : «щиты» — блокировка рекламы и трекер�
 Kageno   : собственная адресная строка поверх движка. Адресная строка стала отдельным классом
            KagenoBar с подсказками (закладки/история/поиск), строкой-статусом (поисковик,
            калькулятор, конвертер единиц, «сайт найден»), кнопкой звёздочки, индикатором
-           соединения и отдельным маленьким окном «Kageno Mini».
+           соединения и отдельным маленьким окном «Kageno Mini» (Ctrl+Shift+K).
+Kageno ✚ : менеджер разрешений сайтов — просмотр, смена доступа и выгрузка разрешений
+           в файл (JSON / CSV / HTML). Класс KagenoPermissionsDialog.
 """
 import glob
 import hashlib
@@ -71,7 +73,8 @@ from PyQt6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, Q
                              QPushButton, QRadioButton, QScrollArea, QSizePolicy, QSlider,
                              QSpinBox, QSplitter, QTabWidget, QTableWidget, QTableWidgetItem,
                              QTabBar, QTextBrowser, QTextEdit, QToolBar, QToolButton,
-                             QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+                             QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+                             QInputDialog)
 
 APP_NAME = "Cid"
 BRAND = "By Cid"
@@ -263,6 +266,7 @@ def make_qss(t):
         border-radius: 10px; padding: 4px; }
     QListWidget#kagenoSug::item { padding: 6px 10px; border-radius: 6px; }
     QListWidget#kagenoSug::item:selected { background: @accent2; color: white; }
+    QDialog#kagenoMini { border: 1px solid @accent; border-radius: 14px; }
     """
     for k in sorted(t, key=len, reverse=True):
         if isinstance(t[k], str):
@@ -567,17 +571,25 @@ class KagenoBar(QWidget):
             return
         self.show_suggestions(text)
 
-    def set_hint(self, text):
+    def set_hint(self, text, push_to_status=False):
+        """Строка-подсказка под полем + (опционально) дубль в статус-бар окна."""
         self._status_text = text or ""
         if not self.compact:
             self.hint.setText(self._status_text)
+        if push_to_status and self.window is not None and hasattr(self.window, "show_kageno_status"):
+            self.window.show_kageno_status(self._status_text)
 
     def set_loading(self, loading):
         self.stop_btn.setVisible(bool(loading))
 
     # ───────────── подсказки ─────────────
     def show_suggestions(self, text):
+        """Подсказки показываются сразу при вводе (Ctrl+↓/Alt+↓ — раскрыть из истории)."""
         q = text.strip().lower()
+        if not q and not getattr(self, "_show_recent", False):
+            self.tips.hide()
+            return
+        self._show_recent = False
         rows = []
         seen = set()
 
@@ -586,12 +598,25 @@ class KagenoBar(QWidget):
                 seen.add(url)
                 rows.append((icon, title[:70], url))
 
-        for b in BOOKMARKS.data:
-            if q in (b.get("title", "") + " " + b.get("url", "")).lower():
-                add("★", b.get("title", b["url"]), b["url"])
-        for h in reversed(HISTORY.data[-400:]):
-            if q in (h.get("title", "") + " " + h.get("url", "")).lower():
-                add("🕘", (h.get("title") or h.get("url"))[:70], h["url"])
+        if q:
+            for b in BOOKMARKS.data:
+                if q in (b.get("title", "") + " " + b.get("url", "")).lower():
+                    add("★", b.get("title", b["url"]), b["url"])
+            for h in reversed(HISTORY.data[-400:]):
+                if q in (h.get("title", "") + " " + h.get("url", "")).lower():
+                    add("🕘", (h.get("title") or h.get("url"))[:70], h["url"])
+
+        if not q and getattr(self, "_show_recent", False):
+            for h in reversed(HISTORY.data[-60:]):
+                add("🕘", (h.get("title") or h.get("url"))[:70], h.get("url", ""))
+
+        # Tab-завершение: общий префикс похожих адресов уже в самом поле.
+        if q and not rows:
+            for b in BOOKMARKS.data:
+                title = b.get("title", "")
+                bm_url = b.get("url", "")
+                if title.lower().startswith(q) or bm_url.lower().startswith(q):
+                    add("★", title or bm_url, bm_url)
 
         kind, _value = self.kageno_route(text)
         if kind == "search":
@@ -609,6 +634,11 @@ class KagenoBar(QWidget):
         self.tips.setGeometry(self._tips_geometry())
         self.tips.show_rows(rows)
 
+    def show_recent_tips(self):
+        """Раскрывает последние сайты по Ctrl+↓ / Alt+↓, без ввода текста."""
+        self._show_recent = True
+        self.show_suggestions("")
+
     def _tips_geometry(self):
         geo = self.input.mapTo(self.window, QPoint(0, self.input.height() + 4))
         width = max(360, self.input.width())
@@ -617,8 +647,6 @@ class KagenoBar(QWidget):
     def on_tip_chosen(self, value):
         if not value:
             return
-        if weight_search_value(self.input.text(), value):
-            pass
         self.apply_suggestion(value, focus=True)
 
     def apply_suggestion(self, value, focus=True):
@@ -630,6 +658,7 @@ class KagenoBar(QWidget):
             self._skip_suggest = False
             self.tips.hide()
             if focus:
+                self.input.setFocus()
                 self.submitted.emit(value)
 
     # ───────────── открытие ─────────────
@@ -640,7 +669,7 @@ class KagenoBar(QWidget):
             QApplication.clipboard().setText(value)
             if self.window is not None and self.window.statusBar():
                 self.window.statusBar().showMessage("Kageno: %s → в буфер обмена" % value, 4000)
-            self.set_hint("=%s   ✓ скопировано" % value)
+            self.set_hint("=%s   ✓ скопировано" % value, push_to_status=True)
             return
         if kind == "empty":
             return
@@ -672,7 +701,12 @@ class KagenoBar(QWidget):
         self.star.setText("★" if on else "☆")
 
     def set_status(self, text, is_url=False):
-        self.set_hint(text if text else self.hint_text(self.input.text()))
+        """Наведение на ссылку: показываем адрес и в подсказке, и в статус-баре."""
+        self.set_hint(text if text else self.hint_text(self.input.text()), push_to_status=True)
+
+    def update_hint(self):
+        """Перерисовывает подсказку после смены поисковика в настройках."""
+        self.set_hint(self.hint_text(self.input.text()))
 
     def on_lock_click(self, _e):
         host = kageno_host_from_title(urllib.parse.urlparse(self.input.text()).netloc)
@@ -687,6 +721,333 @@ class KagenoBar(QWidget):
         self.on_typed(self.input.text())
 
 
-def weight_search_value(query, value):
-    """Служебная проверка: не подменяет ли подсказка ввод пользователя."""
-    return bool(query) and bool(value) and query.strip() != value.strip()
+# ═══════════════════════════════ KAGENO Mini ═══════════════════════════════
+class KagenoMini(QDialog):
+    """Маленькое окно Kageno: только поле ввода, подсказки и Enter.
+
+    Открывается по Ctrl+Shift+K из любого места браузера. Ввод трактуется
+    ровно теми же правилами Kageno (адрес, поиск, g кошки, 2+2, 10 km в mi).
+    """
+
+    def __init__(self, window):
+        super().__init__(window, Qt.WindowType.Popup)
+        self.window = window
+        self.setWindowTitle("Kageno Mini")
+        self.setObjectName("kagenoMini")
+        self.setMinimumWidth(520)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(6)
+        title = QLabel("Kageno Mini · Enter — открыть, Esc — закрыть")
+        title.setObjectName("kagenoHint")
+        lay.addWidget(title)
+        self.bar = KagenoBar(window, compact=True)
+        self.bar.submitted.connect(self.open_value)
+        lay.addWidget(self.bar)
+        self.empty_hint = QLabel("")
+        self.empty_hint.setObjectName("kagenoHint")
+        lay.addWidget(self.empty_hint)
+        self._recent = []
+
+    def push_recent(self, html):
+        """Kageno Mini сразу показывает последние сайты как стартовый экран."""
+        self._recent = html or []
+        self.empty_hint.setText("Последние: %s" % " · ".join(self._recent[:4]) if self._recent else
+                                "Введите адрес или запрос")
+
+    def results_shown(self, rows):
+        """Компактный список результатов: вместо «в новом табе» — здесь же."""
+        self.bar.tips.setGeometry(QRect(10, self.bar.geometry().height() + 6,
+                                        self.width() - 20, min(260, max(1, len(rows)) * 32 + 8)))
+        self.bar.tips.show_rows(rows)
+
+    def open_value(self, text):
+        kind, value = self.bar.kageno_route(text)
+        if kind in ("calc", "unit"):
+            QApplication.clipboard().setText(value)
+            self.bar.set_hint("=%s   ✓ скопировано" % value)
+            return
+        if kind == "empty":
+            return
+        self.window.open_from_kageno(text)
+        self.close()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self.bar._show_recent = True
+        self.bar.input.setFocus()
+
+
+# ═══════════════════════════════ KAGENO Разрешения ═══════════════════════════════
+# Разрешения сайтов (геолокация, камера, микрофон и т. д.) хранятся в PERMISSIONS:
+#   "домен:имя-разрешения" -> "allow" | "deny"
+KAGENO_PERM_ALL = "(любое)"
+
+KAGENO_PERMISSION_NAMES = {
+    "Notifications": "Уведомления",
+    "Geolocation": "Геолокация",
+    "MediaAudioCapture": "Микрофон",
+    "MediaVideoCapture": "Камера",
+    "MediaAudioVideoCapture": "Камера и микрофон",
+    "MediaAudioVideoCanvasCapture": "Захват экрана",
+    "MouseLock": "Захват мыши",
+    "DesktopVideoCapture": "Демонстрация экрана",
+    "DesktopAudioVideoCapture": "Демонстрация экрана со звуком",
+    "ClipboardReadWrite": "Буфер обмена",
+    "ClipboardSanitizedWrite": "Буфер обмена (запись)",
+    "WebGL": "WebGL",
+    "Unknown": "Другое",
+}
+
+
+def kageno_permission_status(host, what):
+    """Разрешение для домена и типа; точный ключ важнее общего."""
+    return PERMISSIONS.data.get("%s:%s" % (host, what)) or PERMISSIONS.data.get("%s:%s" % (host, KAGENO_PERM_ALL))
+
+
+def kageno_export_permissions(path, fmt):
+    """Сохраняет разрешения из PERMISSIONS в файл."""
+    rows = []
+    for key, value in PERMISSIONS.data.items():
+        host, _, what = key.rpartition(":")
+        rows.append({"host": host, "permission": what, "name": KAGENO_PERMISSION_NAMES.get(what, what),
+                     "status": value, "exported": time.strftime("%Y-%m-%d %H:%M:%S")})
+    rows.sort(key=lambda r: (r["host"], r["permission"]))
+    if fmt == "csv":
+        with open(path, "w", encoding="utf-8-sig", newline="") as fh:
+            fh.write("host,permission,permission_ru,access,exported\n")
+            for r in rows:
+                fh.write("%s,%s,%s,%s,%s\n" % tuple('"%s"' % str(r[k]).replace('"', '""') for k in
+                                                     ("host", "permission", "name", "status", "exported")))
+    elif fmt == "html":
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("<!doctype html><meta charset='utf-8'><title>Разрешения сайтов</title>")
+            fh.write("<h1>Разрешения сайтов</h1><table border='1' cellpadding='6'>")
+            fh.write("<tr><th>Сайт</th><th>Разрешение</th><th>Доступ</th><th>Экспорт</th></tr>")
+            for r in rows:
+                fh.write("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % tuple(
+                    html.escape(str(r[k])) for k in ("host", "name", "status", "exported")))
+            fh.write("</table>")
+    else:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(rows, fh, ensure_ascii=False, indent=2)
+    return len(rows)
+
+
+def kageno_import_permissions(path):
+    """Читает JSON или CSV Kageno и добавляет записи в PERMISSIONS.
+
+    JSON: список объектов с полями host, permission, status.
+    CSV: колонки host, permission, status (в любом порядке, по заголовку).
+    """
+    added = 0
+    with open(path, encoding="utf-8-sig") as fh:
+        raw = fh.read()
+    if path.lower().endswith(".json"):
+        data = json.loads(raw)
+        for r in data if isinstance(data, list) else []:
+            host = str(r.get("host", "")).strip().lower()
+            what = str(r.get("permission", KAGENO_PERM_ALL)).strip()
+            status = str(r.get("status", "allow")).strip().lower()
+            if host and status in ("allow", "deny", "ask"):
+                PERMISSIONS.data["%s:%s" % (host, what)] = status
+                added += 1
+    else:
+        import csv as _csv
+        for r in _csv.DictReader(raw.splitlines()):
+            host = (r.get("host") or "").strip().lower()
+            what = (r.get("permission") or KAGENO_PERM_ALL).strip()
+            status = (r.get("status") or r.get("access") or "allow").strip().lower()
+            if host and status in ("allow", "deny", "ask"):
+                PERMISSIONS.data["%s:%s" % (host, what)] = status
+                added += 1
+    PERMISSIONS.save()
+    return added
+
+
+class KagenoPermissionsDialog(QDialog):
+    """Kageno — менеджер разрешений сайтов с экспортом в файл.
+
+    Показывает все сохранённые разрешения, позволяет менять статус,
+    удалять записи и скачивать файл: JSON, CSV или HTML.
+    """
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.window = parent
+        self.setWindowTitle("Kageno — разрешения сайтов")
+        self.resize(820, 560)
+        lay = QVBoxLayout(self)
+
+        top = QHBoxLayout()
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Фильтр по сайту или разрешению…")
+        self.search.textChanged.connect(self.fill)
+        top.addWidget(self.search)
+        add_btn = QPushButton("+ Разрешение")
+        add_btn.setObjectName("secondary")
+        add_btn.clicked.connect(self.add_entry)
+        top.addWidget(add_btn)
+        lay.addLayout(top)
+
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["Сайт", "Разрешение", "Доступ"])
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.setColumnWidth(0, 300)
+        self.table.setColumnWidth(1, 260)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.cellDoubleClicked.connect(self.cycle_status)
+        lay.addWidget(self.table)
+
+        actions = QHBoxLayout()
+        toggle_btn = QPushButton("Сменить доступ")
+        toggle_btn.clicked.connect(self.toggle_status)
+        actions.addWidget(toggle_btn)
+        del_btn = QPushButton("Удалить")
+        del_btn.setObjectName("danger")
+        del_btn.clicked.connect(self.delete_entry)
+        actions.addWidget(del_btn)
+        clear_btn = QPushButton("Удалить все")
+        clear_btn.setObjectName("danger")
+        clear_btn.clicked.connect(self.clear_all)
+        actions.addWidget(clear_btn)
+        actions.addStretch()
+        self.count_lbl = QLabel("")
+        self.count_lbl.setObjectName("kagenoHint")
+        actions.addWidget(self.count_lbl)
+        lay.addLayout(actions)
+
+        export_row = QHBoxLayout()
+        export_row.addWidget(QLabel("Скачать файл:"))
+        for fmt, label in (("json", "JSON"), ("csv", "CSV (Excel)"), ("html", "HTML (таблица)")):
+            b = QPushButton(label)
+            b.clicked.connect(lambda _=False, f=fmt: self.export(f))
+            export_row.addWidget(b)
+        import_btn = QPushButton("Загрузить из файла…")
+        import_btn.setObjectName("secondary")
+        import_btn.clicked.connect(self.import_file)
+        export_row.addWidget(import_btn)
+        export_row.addStretch()
+        lay.addLayout(export_row)
+
+        hint = QLabel("Двойной клик по строке — переключить доступ. "
+                      "«(любое)» важно для разрешений, различающихся только типом.")
+        hint.setObjectName("kagenoHint")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+        self.fill()
+
+    def _keys(self):
+        q = self.search.text().strip().lower()
+        keys = sorted(PERMISSIONS.data, key=lambda k: k.lower())
+        return [k for k in keys if not q or q in k.lower() or
+                q in KAGENO_PERMISSION_NAMES.get(k.rpartition(":")[2], "").lower()]
+
+    def fill(self):
+        self.table.setRowCount(0)
+        self._shown = self._keys()
+        for key in self._shown:
+            host, _, what = key.rpartition(":")
+            status = PERMISSIONS.data.get(key, "ask")
+            row = self.table.rowCount()
+            self.table.insertRow(row)
+            self.table.setItem(row, 0, QTableWidgetItem(host))
+            self.table.setItem(row, 1, QTableWidgetItem("%s (%s)" % (
+                KAGENO_PERMISSION_NAMES.get(what, what), what)))
+            item = QTableWidgetItem({"allow": "✅ Разрешено", "deny": "⛔ Запрещено"}.get(
+                status, "❔ Спрашивать"))
+            item.setForeground(QColor({"allow": "#22c55e", "deny": "#ef4444"}.get(status, "#f59e0b")))
+            self.table.setItem(row, 2, item)
+        self.count_lbl.setText("Записей: %d" % len(self._shown))
+
+    def _current_key(self):
+        row = self.table.currentRow()
+        if 0 <= row < len(getattr(self, "_shown", [])):
+            return self._shown[row]
+        return None
+
+    def _next_status(self, key):
+        order = ("allow", "deny", "ask")
+        try:
+            idx = order.index(PERMISSIONS.data.get(key, "ask"))
+        except ValueError:
+            idx = 2
+        return order[(idx + 1) % len(order)]
+
+    def cycle_status(self, row, _col):
+        self.table.selectRow(row)
+        self.toggle_status()
+
+    def toggle_status(self):
+        key = self._current_key()
+        if not key:
+            return
+        PERMISSIONS.data[key] = self._next_status(key)
+        PERMISSIONS.save()
+        self.fill()
+
+    def delete_entry(self):
+        key = self._current_key()
+        if key and key in PERMISSIONS.data:
+            del PERMISSIONS.data[key]
+            PERMISSIONS.save()
+            self.fill()
+
+    def clear_all(self):
+        if not PERMISSIONS.data:
+            return
+        if QMessageBox.question(self, KAGENO_TITLE, "Удалить все сохранённые разрешения?"
+                                ) == QMessageBox.StandardButton.Yes:
+            PERMISSIONS.data.clear()
+            PERMISSIONS.save()
+            self.fill()
+
+    def add_entry(self):
+        host, ok = QInputDialog.getText(self, "Новое разрешение", "Сайт (домен):")
+        if not ok or not host.strip():
+            return
+        names = list(KAGENO_PERMISSION_NAMES.values())
+        name, ok = QInputDialog.getItem(self, "Новое разрешение", "Тип:", names, 0, False)
+        if not ok:
+            return
+        what = next(k for k, v in KAGENO_PERMISSION_NAMES.items() if v == name)
+        PERMISSIONS.data["%s:%s" % (host.strip().lower().replace("https://", "").split("/")[0], what)] = "allow"
+        PERMISSIONS.save()
+        self.fill()
+
+    def export(self, fmt):
+        ext = {"json": "json", "csv": "csv", "html": "html"}[fmt]
+        default = os.path.join(QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.DownloadLocation) or BASE_DIR,
+            time.strftime("kageno_permissions_%Y%m%d.%s") % ext)
+        path, _ = QFileDialog.getSaveFileName(self, "Скачать разрешения Kageno", default,
+                                              "%s (*.%s)" % (ext.upper(), ext))
+        if not path:
+            return
+        if not path.lower().endswith("." + ext):
+            path += "." + ext
+        try:
+            count = kageno_export_permissions(path, fmt)
+        except Exception as exc:
+            QMessageBox.warning(self, KAGENO_TITLE, "Не удалось сохранить файл: %s" % exc)
+            return
+        if self.window is not None and self.window.statusBar():
+            self.window.statusBar().showMessage("Kageno: %d разрешений → %s" % (count, path), 6000)
+        QMessageBox.information(self, KAGENO_TITLE,
+                                "Сохранено разрешений: %d\n\nФайл: %s" % (count, path))
+
+    def import_file(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Загрузить разрешения Kageno", "",
+                                              "Kageno (*.json *.csv)")
+        if not path:
+            return
+        try:
+            added = kageno_import_permissions(path)
+        except Exception as exc:
+            QMessageBox.warning(self, KAGENO_TITLE, "Не удалось прочитать файл: %s" % exc)
+            return
+        self.fill()
+        if self.window is not None and self.window.statusBar():
+            self.window.statusBar().showMessage("Kageno: добавлено разрешений — %d" % added, 5000)
+
